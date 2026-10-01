@@ -84,7 +84,7 @@ func (o *Otel) getInstruments() *instruments {
 		dur, err := meter.Float64Histogram(
 			o.durationName(),
 			metric.WithDescription(fmt.Sprintf("Duration of %s Nexus RPC calls", o.side)),
-			metric.WithUnit("ms"),
+			metric.WithUnit("s"),
 		)
 		if err != nil {
 			dur, _ = noop.NewMeterProvider().Meter("").Float64Histogram("")
@@ -141,10 +141,11 @@ func (o *Otel) EndSpan(span trace.Span, err error) {
 	span.End()
 }
 
-// RecordCall records duration and request count for one RPC call.
+// RecordCall records duration and request count for one RPC call. The
+// duration unit is seconds, the house standard for every duration metric.
 func (o *Otel) RecordCall(ctx context.Context, start time.Time, method, service string, err error, extra ...attribute.KeyValue) {
 	instr := o.getInstruments()
-	durMs := float64(time.Since(start).Microseconds()) / 1000.0
+	durS := time.Since(start).Seconds()
 
 	attrs := []attribute.KeyValue{
 		attribute.String("rpc.system", rpcSystem),
@@ -159,7 +160,7 @@ func (o *Otel) RecordCall(ctx context.Context, start time.Time, method, service 
 	}
 
 	opt := metric.WithAttributes(attrs...)
-	instr.duration.Record(ctx, durMs, opt)
+	instr.duration.Record(ctx, durS, opt)
 	instr.requests.Add(ctx, 1, opt)
 }
 

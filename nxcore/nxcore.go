@@ -450,11 +450,13 @@ func (nc *NexusConn) Exec(method string, params interface{}) (result interface{}
 }
 
 // PingCtx pings Nexus server, timeout is the max time waiting for server response,
-// after that ErrTimeout is returned. Records OTel metrics and creates a client span.
+// after that ErrTimeout is returned. Records OTel metrics but NO span: the
+// keepalive runs constantly and one-span traces would be pure noise in the
+// trace store — the rpc.client.requests{rpc.method="sys.ping"} counter is the
+// link-health signal.
 func (nc *NexusConn) PingCtx(ctx context.Context, timeout time.Duration) (err error) {
 	start := time.Now()
-	ctx, span := startClientSpan(ctx, "sys.ping")
-	defer func() { endClientSpan(span, err); recordRPCCall(ctx, start, "sys.ping", err) }()
+	defer func() { recordRPCCall(ctx, start, "sys.ping", err) }()
 
 	id, rch, err := nc.ExecNoWait("sys.ping", injectTraceparent(ctx, nil))
 	if err != nil {
