@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -167,6 +168,11 @@ func (o *Otel) RecordCall(ctx context.Context, start time.Time, method, service 
 // ErrorTypeFromCode builds a default error.type string from a numeric code,
 // honouring an optional ErrStr-like map. It is used by module-provided
 // ErrorTyper implementations.
+// ErrorTypeFromCode classifies an error for the error.type metric attribute:
+// JSON-RPC errors map to their ErrStr name (or rpc_error_<code>); non-RPC
+// (transport) errors classify by what the stdlib recognises — timeout,
+// cancelled, transport — so connection failures are never anonymous in the
+// metrics; anything else falls back to the unknown token.
 func ErrorTypeFromCode(err error, errStr map[int]string, unknown string) string {
 	var rpcErr RPCError
 	if errors.As(err, &rpcErr) {
@@ -175,5 +181,20 @@ func ErrorTypeFromCode(err error, errStr map[int]string, unknown string) string 
 		}
 		return fmt.Sprintf("rpc_error_%d", rpcErr.Code())
 	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case isNetError(err):
+		return "transport"
+	}
 	return unknown
+}
+
+// isNetError reports whether err wraps a net.Error (dial/connection
+// failures surface as *net.OpError and friends).
+func isNetError(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne)
 }
