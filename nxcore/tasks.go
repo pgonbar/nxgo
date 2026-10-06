@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -15,9 +16,10 @@ import (
 // If ctx carries an active OTel span its W3C traceparent is injected into
 // params["@metadata"]["traceparent"], enabling end-to-end trace correlation
 // through the Nexus broker to the worker that pulls the task.
-// The task.push span/metrics are enriched with the destination: rpc.service
-// holds the derived Nexus path (best-effort: the real path is decided by the
-// broker on pull) and nexus.task.method holds the full task method.
+// The task.push span/metrics describe the logical destination so they join
+// with the server-side task.serve spans: rpc.method is the destination
+// method, rpc.service the destination service (trailing table dot removed),
+// and nexus.task.method holds the full raw task method.
 func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params interface{}, timeout time.Duration, opts ...*TaskOpts) (interface{}, error) {
 	par := ei.M{
 		"method": method,
@@ -38,7 +40,8 @@ func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params inte
 		par["timeout"] = float64(timeout) / float64(time.Second)
 	}
 	return nc.execCtx(ctx, "task.push", par,
-		attribute.String("rpc.service", serviceFromMethod(method)),
+		attribute.String("rpc.method", method[strings.LastIndex(method, ".")+1:]),
+		attribute.String("rpc.service", strings.TrimSuffix(serviceFromMethod(method), ".")),
 		attribute.String("nexus.task.method", method),
 	)
 }
