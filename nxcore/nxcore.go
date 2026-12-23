@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/jaracil/ei"
 	"github.com/jaracil/smartio"
@@ -406,23 +405,19 @@ func (nc *NexusConn) ExecNoWait(method string, params interface{}) (id uint64, r
 }
 
 // ExecCtx is a low level JSON-RPC call function with context support.
-// It records OTel metrics and creates a client span for every call. If ctx carries an active span it
-// becomes the parent; otherwise a root span is created. The W3C traceparent of the active span is
+// It creates a client span for every call and measures it. If ctx carries an active span it
+// becomes the parent; otherwise a root span is created. The W3C traceparent of the call is
 // injected into params["@metadata"]["traceparent"] so the server side can correlate traces end-to-end.
 func (nc *NexusConn) ExecCtx(ctx context.Context, method string, params interface{}) (result interface{}, err error) {
-	return nc.execCtx(ctx, method, params)
+	ctx, call := rpcOtel.Start(ctx, method)
+	defer func() { call.End(err) }()
+	return nc.exec(method, injectTraceparent(ctx, params))
 }
 
-// execCtx is ExecCtx with support for extra OTel attributes on the call span
-// and its metrics.
-func (nc *NexusConn) execCtx(ctx context.Context, method string, params interface{}, extra ...attribute.KeyValue) (result interface{}, err error) {
-	start := time.Now()
-	ctx, span := startClientSpan(ctx, method, extra...)
-	defer func() { endClientSpan(span, err) }()
-
-	id, rch, err := nc.ExecNoWait(method, injectTraceparent(ctx, params))
+// exec makes the call and waits for its response, without telemetry.
+func (nc *NexusConn) exec(method string, params interface{}) (interface{}, error) {
+	id, rch, err := nc.ExecNoWait(method, params)
 	if err != nil {
-		recordRPCCall(ctx, start, method, err, extra...)
 		return nil, err
 	}
 	defer nc.delId(id)
@@ -430,16 +425,12 @@ func (nc *NexusConn) execCtx(ctx context.Context, method string, params interfac
 	select {
 	case res := <-rch:
 		if res.Error != nil {
-			err = res.Error
-		} else {
-			result = res.Result
+			return nil, res.Error
 		}
+		return res.Result, nil
 	case <-nc.context.Done():
-		err = NewJsonRpcErr(ErrConnClosed, "", nil)
+		return nil, NewJsonRpcErr(ErrConnClosed, "", nil)
 	}
-
-	recordRPCCall(ctx, start, method, err, extra...)
-	return
 }
 
 // Exec is a low level JSON-RPC call function.
@@ -450,13 +441,12 @@ func (nc *NexusConn) Exec(method string, params interface{}) (result interface{}
 }
 
 // PingCtx pings Nexus server, timeout is the max time waiting for server response,
-// after that ErrTimeout is returned. Records OTel metrics but NO span: the
-// keepalive runs constantly and one-span traces would be pure noise in the
-// trace store — the rpc.client.requests{rpc.method="sys.ping"} counter is the
-// link-health signal.
+// after that ErrTimeout is returned. It is measured but has NO span: the
+// keepalive runs constantly and one-span traces would be pure noise.
+// rpc.client.call.duration{rpc.method="sys.ping"} tells the link health.
 func (nc *NexusConn) PingCtx(ctx context.Context, timeout time.Duration) (err error) {
 	start := time.Now()
-	defer func() { recordRPCCall(ctx, start, "sys.ping", err) }()
+	defer func() { rpcOtel.Record(ctx, start, "sys.ping", err) }()
 
 	id, rch, err := nc.ExecNoWait("sys.ping", injectTraceparent(ctx, nil))
 	if err != nil {

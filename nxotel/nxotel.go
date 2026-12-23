@@ -1,7 +1,9 @@
-// Package nxotel provides shared OpenTelemetry helpers for Nexus RPC
-// instrumentation. Both the client side and the server side
-// use it so metric names, span attributes and status handling
-// stay consistent across the whole Nexus ecosystem.
+// Package nxotel provides the OpenTelemetry instrumentation of Nexus RPC
+// calls. The client and the server side both use it, so that names,
+// attributes and error classes are the same across the whole Nexus ecosystem.
+//
+// It follows the stable RPC semantic conventions:
+// https://opentelemetry.io/docs/specs/semconv/rpc/
 package nxotel
 
 import (
@@ -9,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -30,171 +34,210 @@ const (
 	Client Side = "client"
 )
 
-// rpcSystem is the value used for rpc.system on all Nexus spans/metrics.
-const rpcSystem = "nexus"
+const (
+	// rpcSystem is rpc.system.name: Nexus speaks JSON-RPC 2.0.
+	rpcSystem = "jsonrpc"
+	// otherMethod stands for any method that does not exist. Such names come
+	// from outside, so using them as they are would create endless series.
+	otherMethod = "_OTHER"
+	// codeMethodNotFound is the JSON-RPC code of an unknown method.
+	codeMethodNotFound = -32601
+)
+
+// durationBuckets are the histogram boundaries, in seconds. OpenTelemetry
+// recommends 0.1ms to 60s for RPC in general; Nexus tasks go through a queue
+// and may run for minutes, so there is less detail below 5ms and more above
+// 10s.
+var durationBuckets = []float64{
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600,
+}
 
 // RPCError is satisfied by the JsonRpcErr types which expose Code() int.
 type RPCError interface {
 	Code() int
 }
 
-// ErrorTyper maps an error to a low-cardinality string suitable for the
-// error.type metric attribute.
-type ErrorTyper func(err error) string
-
-// instruments holds the OTel metric instruments. They are created lazily on
-// first use so that otel.SetMeterProvider has already been called by the
-// application before the instruments are registered.
-type instruments struct {
-	duration metric.Float64Histogram
-	requests metric.Int64Counter
-}
-
-// Otel encapsulates the OTel instrumentation for one RPC side.
+// Otel instruments one side of the RPC calls.
 type Otel struct {
-	scope      string
-	side       Side
-	errorTyper ErrorTyper
-	instrs     *instruments
-	instrsOnce sync.Once
+	scope string
+	side  Side
+
+	// The histogram is created on first use so that the application has
+	// already called otel.SetMeterProvider.
+	duration     metric.Float64Histogram
+	durationOnce sync.Once
 }
 
-// New creates an Otel instrumenter for the given scope and side. A nil
-// errorTyper falls back to a generic one that classifies errors by code.
-func New(scope string, side Side, errorTyper ErrorTyper) *Otel {
-	if errorTyper == nil {
-		errorTyper = func(err error) string {
-			return ErrorTypeFromCode(err, nil, "unknown")
-		}
-	}
-	return &Otel{scope: scope, side: side, errorTyper: errorTyper}
+// New creates an Otel for the given instrumentation scope and side.
+func New(scope string, side Side) *Otel {
+	return &Otel{scope: scope, side: side}
 }
 
-func (o *Otel) durationName() string {
-	return "rpc." + string(o.side) + ".duration"
+// Call is one RPC in progress. Its span and its metric share duration, method
+// and error, so they never disagree.
+type Call struct {
+	otel   *Otel
+	ctx    context.Context
+	span   trace.Span
+	start  time.Time
+	method string
 }
 
-func (o *Otel) counterName() string {
-	return "rpc." + string(o.side) + ".requests"
+// Start begins a call to method, the full Nexus method ("test.fibonacci.fib").
+// The returned context carries its span. [Call.End] must be called once.
+func (o *Otel) Start(ctx context.Context, method string) (context.Context, *Call) {
+	return o.start(ctx, method, method, semconv.RPCMethod(method))
 }
 
-func (o *Otel) getInstruments() *instruments {
-	o.instrsOnce.Do(func() {
-		meter := otel.GetMeterProvider().Meter(o.scope)
-
-		dur, err := meter.Float64Histogram(
-			o.durationName(),
-			metric.WithDescription(fmt.Sprintf("Duration of %s Nexus RPC calls", o.side)),
-			metric.WithUnit("s"),
-		)
-		if err != nil {
-			dur, _ = noop.NewMeterProvider().Meter("").Float64Histogram("")
-			otel.Handle(fmt.Errorf("nxotel: failed to create %s histogram: %w", o.durationName(), err))
-		}
-
-		req, err := meter.Int64Counter(
-			o.counterName(),
-			metric.WithDescription(fmt.Sprintf("Total %s Nexus RPC calls", o.side)),
-		)
-		if err != nil {
-			req, _ = noop.NewMeterProvider().Meter("").Int64Counter("")
-			otel.Handle(fmt.Errorf("nxotel: failed to create %s counter: %w", o.counterName(), err))
-		}
-
-		o.instrs = &instruments{duration: dur, requests: req}
-	})
-	return o.instrs
+// StartUnknown begins a call to a method that this server does not have. The
+// requested name is kept in the span only.
+func (o *Otel) StartUnknown(ctx context.Context, requested string) (context.Context, *Call) {
+	return o.start(ctx, rpcSystem, otherMethod,
+		semconv.RPCMethod(otherMethod), semconv.RPCMethodOriginal(requested))
 }
 
-// StartSpan starts an RPC span. service is the Nexus path for the server side
-// and may be empty on the client side (the client does not know the remote
-// service path). Extra attributes (e.g. the pushed task destination) can be
-// provided to enrich the span.
-func (o *Otel) StartSpan(ctx context.Context, method, service string, extra ...attribute.KeyValue) (context.Context, trace.Span) {
+func (o *Otel) start(ctx context.Context, spanName, method string, attrs ...attribute.KeyValue) (context.Context, *Call) {
 	kind := trace.SpanKindClient
 	if o.side == Server {
 		kind = trace.SpanKindServer
 	}
-
-	attrs := []attribute.KeyValue{
-		attribute.String("rpc.system", rpcSystem),
-		attribute.String("rpc.method", method),
-	}
-	if service != "" {
-		attrs = append(attrs, attribute.String("rpc.service", service))
-	}
-	attrs = append(attrs, extra...)
-
-	return otel.Tracer(o.scope).Start(ctx, method,
+	start := time.Now()
+	ctx, span := otel.Tracer(o.scope).Start(ctx, spanName,
 		trace.WithSpanKind(kind),
+		trace.WithTimestamp(start),
+		trace.WithAttributes(semconv.RPCSystemNameKey.String(rpcSystem)),
 		trace.WithAttributes(attrs...),
 	)
+	return ctx, &Call{otel: o, ctx: ctx, span: span, start: start, method: method}
 }
 
-// EndSpan sets the span status based on err and ends it. Successful spans are
-// left with an Unset status (per OTel spec Unset already means "completed
-// without error"); only errors set an explicit Error status.
-func (o *Otel) EndSpan(span trace.Span, err error) {
+// End finishes the call and returns its duration. A non-nil err marks it as
+// failed, with the class given by [ErrorType].
+func (c *Call) End(err error) time.Duration {
+	return c.EndWithType(err, ErrorType(err))
+}
+
+// EndWithType is [Call.End] for callers that know a better error.type. It must
+// be one of a few fixed values, since it is a metric attribute.
+//
+// The error is not recorded as a span event: OpenTelemetry deprecated that in
+// favor of logs.
+func (c *Call) EndWithType(err error, errorType string) time.Duration {
+	took := time.Since(c.start)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		c.span.SetStatus(codes.Error, err.Error())
+		c.span.SetAttributes(errorAttrs(err, errorType)...)
 	}
-	span.End()
+	c.span.End(trace.WithTimestamp(c.start.Add(took)))
+	c.otel.record(c.ctx, took, c.method, err, errorType)
+	return took
 }
 
-// RecordCall records duration and request count for one RPC call. The
-// duration unit is seconds, the house standard for every duration metric.
-func (o *Otel) RecordCall(ctx context.Context, start time.Time, method, service string, err error, extra ...attribute.KeyValue) {
-	instr := o.getInstruments()
-	durS := time.Since(start).Seconds()
+// Record measures a call without creating a span for it.
+func (o *Otel) Record(ctx context.Context, start time.Time, method string, err error) {
+	o.record(ctx, time.Since(start), method, err, ErrorType(err))
+}
 
+func (o *Otel) record(ctx context.Context, took time.Duration, method string, err error, errorType string) {
+	if code, ok := StatusCode(err); ok && code == codeMethodNotFound {
+		method = otherMethod
+	}
 	attrs := []attribute.KeyValue{
-		attribute.String("rpc.system", rpcSystem),
-		attribute.String("rpc.method", method),
+		semconv.RPCSystemNameKey.String(rpcSystem),
+		semconv.RPCMethod(method),
 	}
-	if service != "" {
-		attrs = append(attrs, attribute.String("rpc.service", service))
-	}
-	attrs = append(attrs, extra...)
 	if err != nil {
-		attrs = append(attrs, attribute.String("error.type", o.errorTyper(err)))
+		attrs = append(attrs, errorAttrs(err, errorType)...)
 	}
-
-	opt := metric.WithAttributes(attrs...)
-	instr.duration.Record(ctx, durS, opt)
-	instr.requests.Add(ctx, 1, opt)
+	o.histogram().Record(ctx, took.Seconds(), metric.WithAttributes(attrs...))
 }
 
-// ErrorTypeFromCode builds a default error.type string from a numeric code,
-// honouring an optional ErrStr-like map. It is used by module-provided
-// ErrorTyper implementations.
-// ErrorTypeFromCode classifies an error for the error.type metric attribute:
-// JSON-RPC errors map to their ErrStr name (or rpc_error_<code>); non-RPC
-// (transport) errors classify by what the stdlib recognises — timeout,
-// cancelled, transport — so connection failures are never anonymous in the
-// metrics; anything else falls back to the unknown token.
-func ErrorTypeFromCode(err error, errStr map[int]string, unknown string) string {
+func (o *Otel) histogram() metric.Float64Histogram {
+	o.durationOnce.Do(func() {
+		name := "rpc." + string(o.side) + ".call.duration"
+		direction := "outgoing"
+		if o.side == Server {
+			direction = "incoming"
+		}
+		h, err := otel.GetMeterProvider().Meter(o.scope).Float64Histogram(name,
+			metric.WithDescription("Measures the duration of an "+direction+" Remote Procedure Call (RPC)."),
+			metric.WithUnit("s"),
+			metric.WithExplicitBucketBoundaries(durationBuckets...),
+		)
+		if err != nil {
+			otel.Handle(fmt.Errorf("nxotel: failed to create %s: %w", name, err))
+			h, _ = noop.NewMeterProvider().Meter("").Float64Histogram("")
+		}
+		o.duration = h
+	})
+	return o.duration
+}
+
+func errorAttrs(err error, errorType string) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{semconv.ErrorTypeKey.String(errorType)}
+	if code, ok := StatusCode(err); ok {
+		attrs = append(attrs, semconv.RPCStatusCode(strconv.Itoa(code)))
+	}
+	return attrs
+}
+
+// StatusCode returns the JSON-RPC code of err, if it has one.
+func StatusCode(err error) (int, bool) {
 	var rpcErr RPCError
 	if errors.As(err, &rpcErr) {
-		if s, ok := errStr[rpcErr.Code()]; ok {
-			return s
-		}
-		return fmt.Sprintf("rpc_error_%d", rpcErr.Code())
+		return rpcErr.Code(), true
 	}
+	return 0, false
+}
+
+// ErrorType returns the error.type of err: one of nine classes that are the
+// same in logs, spans and metrics, or "" when err is nil. OpenTelemetry
+// suggests the status code here; we send that apart, in rpc.status_code,
+// because a class can also be compared with systems that do not use Nexus.
+func ErrorType(err error) string {
+	if err == nil {
+		return ""
+	}
+	if code, ok := StatusCode(err); ok {
+		return errorTypeFromCode(code)
+	}
+	var netErr net.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
-	case isNetError(err):
-		return "transport"
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return "timeout"
+		}
+		return "connection"
 	}
-	return unknown
+	return "internal"
 }
 
-// isNetError reports whether err wraps a net.Error (dial/connection
-// failures surface as *net.OpError and friends).
-func isNetError(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne)
+// errorTypeFromCode classifies the codes declared in nxcore. The codes that
+// each service defines for itself are "internal": rpc.status_code tells them
+// apart.
+func errorTypeFromCode(code int) string {
+	switch code {
+	case -32700, -32600, -32602, -32099: // parse, invalid request, invalid params, not supported
+		return "invalid_input"
+	case codeMethodNotFound, -32002, -32003: // method, task, pipe
+		return "not_found"
+	case -32004, -32010: // invalid user, permission denied
+		return "unauthorized"
+	case -32000:
+		return "timeout"
+	case -32001:
+		return "cancelled"
+	case -32011:
+		return "expired"
+	case -32005, -32006: // user exists, lock not owned
+		return "conflict"
+	case -32007:
+		return "connection"
+	default:
+		return "internal"
+	}
 }

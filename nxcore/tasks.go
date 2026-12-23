@@ -4,23 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/jaracil/ei"
 )
 
 // TaskPushCtx pushes a task to Nexus with context propagation.
-// If ctx carries an active OTel span its W3C traceparent is injected into
-// params["@metadata"]["traceparent"], enabling end-to-end trace correlation
-// through the Nexus broker to the worker that pulls the task.
-// The task.push span/metrics describe the logical destination so they join
-// with the server-side task.serve spans: rpc.method is the destination
-// method, rpc.service the destination service (trailing table dot removed),
-// and nexus.task.method holds the full raw task method.
-func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params interface{}, timeout time.Duration, opts ...*TaskOpts) (interface{}, error) {
+// It creates a client span named after the task method and injects its W3C
+// traceparent into params["@metadata"]["traceparent"]: the span of the worker
+// that pulls the task becomes its child, and both belong to the same trace
+// even when ctx has none.
+func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params interface{}, timeout time.Duration, opts ...*TaskOpts) (result interface{}, err error) {
+	ctx, call := rpcOtel.Start(ctx, method)
+	defer func() { call.End(err) }()
+
 	par := ei.M{
 		"method": method,
 		"params": injectTraceparent(ctx, params),
@@ -39,11 +36,7 @@ func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params inte
 	if timeout > 0 {
 		par["timeout"] = float64(timeout) / float64(time.Second)
 	}
-	return nc.execCtx(ctx, "task.push", par,
-		attribute.String("rpc.method", method[strings.LastIndex(method, ".")+1:]),
-		attribute.String("rpc.service", strings.TrimSuffix(serviceFromMethod(method), ".")),
-		attribute.String("nexus.task.method", method),
-	)
+	return nc.exec("task.push", par)
 }
 
 // TaskPush pushes a task to Nexus cloud.
@@ -85,19 +78,20 @@ func (nc *NexusConn) TaskPull(prefix string, timeout time.Duration) (*Task, erro
 	return nc.TaskPullCtx(context.Background(), prefix, timeout)
 }
 
-// TaskPullCtx pulls a task from Nexus cloud with context propagation.
-// The task.pull span/metrics carry the served prefix as rpc.service.
+// TaskPullCtx pulls a task from Nexus cloud.
+// It has no span nor metric: it only waits, and most waits end empty. ctx is
+// not used.
 // prefix is the method prefix we want pull Ex. "test.fibonacci"
 // timeout is the maximum time waiting for a task.
 // Returns a new incomming Task or error.
-func (nc *NexusConn) TaskPullCtx(ctx context.Context, prefix string, timeout time.Duration) (*Task, error) {
+func (nc *NexusConn) TaskPullCtx(_ context.Context, prefix string, timeout time.Duration) (*Task, error) {
 	par := map[string]interface{}{
 		"prefix": prefix,
 	}
 	if timeout > 0 {
 		par["timeout"] = float64(timeout) / float64(time.Second)
 	}
-	res, err := nc.execCtx(ctx, "task.pull", par, attribute.String("rpc.service", prefix))
+	res, err := nc.exec("task.pull", par)
 	if err != nil {
 		return nil, err
 	}
