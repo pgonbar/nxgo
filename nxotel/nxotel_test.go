@@ -36,7 +36,9 @@ func TestErrorType(t *testing.T) {
 		{"nil", nil, ""},
 		{"rpc code", fakeRPCError{-32000}, "timeout"},
 		{"wrapped rpc code", fmt.Errorf("push: %w", fakeRPCError{-32602}), "invalid_input"},
-		{"service code", fakeRPCError{42}, "internal"},
+		{"service code", fakeRPCError{42}, "rejected"},
+		{"negative service code", fakeRPCError{-20001}, "rejected"},
+		{"unknown reserved code", fakeRPCError{-32501}, "internal"},
 		{"deadline", context.DeadlineExceeded, "timeout"},
 		{"canceled", context.Canceled, "cancelled"},
 		{"net error", fmt.Errorf("dial: %w", fakeNetError{}), "connection"},
@@ -111,10 +113,10 @@ func TestCall(t *testing.T) {
 		},
 		{
 			"failure",
-			func(o *Otel) { _, c := o.Start(context.Background(), "test.fib"); c.End(fakeRPCError{-32602}) },
+			func(o *Otel) { _, c := o.Start(context.Background(), "test.fib"); c.End(fakeRPCError{-32603}) },
 			"test.fib",
-			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "invalid_input", "rpc.status_code": "-32602"},
-			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "invalid_input", "rpc.status_code": "-32602"},
+			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "internal", "rpc.status_code": "-32603"},
+			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "internal", "rpc.status_code": "-32603"},
 			codes.Error,
 		},
 		{
@@ -126,7 +128,7 @@ func TestCall(t *testing.T) {
 			"test.fib",
 			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "conflict", "rpc.status_code": "7"},
 			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "error.type": "conflict", "rpc.status_code": "7"},
-			codes.Error,
+			codes.Unset, // rejected: see TestRejectionStatus
 		},
 		{
 			"unknown method on the server",
@@ -137,7 +139,7 @@ func TestCall(t *testing.T) {
 			"jsonrpc",
 			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "_OTHER", "rpc.method_original": "test.x1", "error.type": "not_found", "rpc.status_code": "-32601"},
 			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "_OTHER", "error.type": "not_found", "rpc.status_code": "-32601"},
-			codes.Error,
+			codes.Unset, // rejected: see TestRejectionStatus
 		},
 		{
 			// The client only learns it at the end, with the span already named.
@@ -152,7 +154,11 @@ func TestCall(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			exp, reader := telemetry(t)
-			tc.run(New("test", Server))
+			side := Server
+			if tc.name == "unknown method on the client" {
+				side = Client
+			}
+			tc.run(New("test", side))
 
 			spans := exp.GetSpans()
 			if len(spans) != 1 {
@@ -166,7 +172,7 @@ func TestCall(t *testing.T) {
 				t.Errorf("span attributes:\n got %v\nwant %v", got, tc.spanAttrs)
 			}
 
-			ps := points(t, reader, "rpc.server.call.duration")
+			ps := points(t, reader, "rpc."+string(side)+".call.duration")
 			if len(ps) != 1 {
 				t.Fatalf("got %d series, want 1", len(ps))
 			}
@@ -180,5 +186,33 @@ func TestCall(t *testing.T) {
 				t.Errorf("the span lasts %v and the metric says %v", took, ps[0].Sum)
 			}
 		})
+	}
+}
+
+// A server that says no has done its work: its span is not a failure. For the
+// client it is one, because it did not get what it asked for.
+func TestRejectionStatus(t *testing.T) {
+	for _, tc := range []struct {
+		side Side
+		code int
+		want codes.Code
+	}{
+		{Server, 1, codes.Unset},
+		{Server, -32602, codes.Unset},
+		{Server, -32603, codes.Error},
+		{Server, -32000, codes.Error},
+		{Client, 1, codes.Error},
+		{Client, -32602, codes.Error},
+	} {
+		spans, _ := telemetry(t)
+		_, c := New("test", tc.side).Start(context.Background(), "test.fib")
+		c.End(fakeRPCError{tc.code})
+		sp := spans.GetSpans()[0]
+		if sp.Status.Code != tc.want {
+			t.Errorf("%s %d: status %v, want %v", tc.side, tc.code, sp.Status.Code, tc.want)
+		}
+		if strs(sp.Attributes)["error.type"] == "" {
+			t.Errorf("%s %d: no error.type", tc.side, tc.code)
+		}
 	}
 }

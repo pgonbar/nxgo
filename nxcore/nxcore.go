@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-
 	"github.com/jaracil/ei"
 	"github.com/jaracil/smartio"
 )
@@ -104,8 +103,15 @@ type JsonRpcRes struct {
 	Error   *JsonRpcErr `json:"error,omitempty"`
 }
 
-// NexusConn represents the Nexus connection.
+// NexusConn is a connection to Nexus. [NexusConn.WithContext] gives views of
+// the same connection whose calls belong to a trace.
 type NexusConn struct {
+	*connState
+	callCtx context.Context // nil: no trace
+}
+
+// connState is what all the views of a connection share.
+type connState struct {
 	connId            string
 	conn              net.Conn
 	connRx            *smartio.SmartReader
@@ -224,7 +230,7 @@ type CountOpts struct {
 
 // NewNexusConn creates new nexus connection from net.conn
 func NewNexusConn(conn net.Conn) *NexusConn {
-	nc := &NexusConn{
+	nc := &NexusConn{connState: &connState{
 		conn:              conn,
 		connRx:            smartio.NewSmartReader(conn),
 		connTx:            smartio.NewSmartWriter(conn),
@@ -234,7 +240,7 @@ func NewNexusConn(conn net.Conn) *NexusConn {
 		NexusVersion:      &NxVersion{0, 0, 0},
 		inactivityTimeout: -1 * time.Second,
 		inactivityTimer:   time.NewTimer(-1 * time.Second),
-	}
+	}}
 	//This line is not blocking. By default a negative duration on a timer makes it stop.
 	<-nc.inactivityTimer.C
 
@@ -243,6 +249,25 @@ func NewNexusConn(conn net.Conn) *NexusConn {
 	go nc.recvWorker()
 	go nc.mainWorker()
 	return nc
+}
+
+// WithContext returns a view of the same connection whose calls without a
+// context of their own (Exec, TaskPush, UserList…) use ctx for their trace. The
+// cancellation of ctx does not affect them. Closing a view closes the
+// connection.
+func (nc *NexusConn) WithContext(ctx context.Context) *NexusConn {
+	if nc == nil {
+		return nil
+	}
+	return &NexusConn{connState: nc.connState, callCtx: ctx}
+}
+
+// callContext is the context of the calls that do not receive one.
+func (nc *NexusConn) callContext() context.Context {
+	if nc == nil || nc.callCtx == nil {
+		return context.Background()
+	}
+	return nc.callCtx
 }
 
 func (nc *NexusConn) pushReq(req *JsonRpcReq) (err error) {
@@ -434,10 +459,10 @@ func (nc *NexusConn) exec(method string, params interface{}) (interface{}, error
 }
 
 // Exec is a low level JSON-RPC call function.
-// It delegates to ExecCtx with context.Background(), producing a root span.
+// Its span belongs to the trace given to [NexusConn.WithContext], if any.
 // Prefer ExecCtx when a propagated context is available.
 func (nc *NexusConn) Exec(method string, params interface{}) (result interface{}, err error) {
-	return nc.ExecCtx(context.Background(), method, params)
+	return nc.ExecCtx(nc.callContext(), method, params)
 }
 
 // PingCtx pings Nexus server, timeout is the max time waiting for server response,
@@ -467,7 +492,7 @@ func (nc *NexusConn) PingCtx(ctx context.Context, timeout time.Duration) (err er
 // Ping pings Nexus server, timeout is the max time waiting for server response,
 // after that ErrTimeout is returned.
 func (nc *NexusConn) Ping(timeout time.Duration) (err error) {
-	return nc.PingCtx(context.Background(), timeout)
+	return nc.PingCtx(nc.callContext(), timeout)
 }
 
 // SetSessionExpirationTimeout sets an expiration timeout. When it is reached the connection will be closed

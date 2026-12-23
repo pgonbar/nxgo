@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -51,6 +52,10 @@ const (
 var durationBuckets = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600,
 }
+
+// DurationBuckets returns the histogram boundaries of the calls, in seconds, for
+// other durations that are compared with them.
+func DurationBuckets() []float64 { return slices.Clone(durationBuckets) }
 
 // RPCError is satisfied by the JsonRpcErr types which expose Code() int.
 type RPCError interface {
@@ -120,12 +125,18 @@ func (c *Call) End(err error) time.Duration {
 // EndWithType is [Call.End] for callers that know a better error.type. It must
 // be one of a few fixed values, since it is a metric attribute.
 //
+// The span of a server that rejects a request (see [IsRejection]) has the
+// error.type but not the status Error, as OpenTelemetry does with the 4xx of
+// HTTP: the server worked.
+//
 // The error is not recorded as a span event: OpenTelemetry deprecated that in
 // favor of logs.
 func (c *Call) EndWithType(err error, errorType string) time.Duration {
 	took := time.Since(c.start)
 	if err != nil {
-		c.span.SetStatus(codes.Error, err.Error())
+		if c.otel.side == Client || !IsRejection(errorType) {
+			c.span.SetStatus(codes.Error, err.Error())
+		}
 		c.span.SetAttributes(errorAttrs(err, errorType)...)
 	}
 	c.span.End(trace.WithTimestamp(c.start.Add(took)))
@@ -190,7 +201,7 @@ func StatusCode(err error) (int, bool) {
 	return 0, false
 }
 
-// ErrorType returns the error.type of err: one of nine classes that are the
+// ErrorType returns the error.type of err: one of ten classes that are the
 // same in logs, spans and metrics, or "" when err is nil. OpenTelemetry
 // suggests the status code here; we send that apart, in rpc.status_code,
 // because a class can also be compared with systems that do not use Nexus.
@@ -216,9 +227,20 @@ func ErrorType(err error) string {
 	return "internal"
 }
 
-// errorTypeFromCode classifies the codes declared in nxcore. The codes that
-// each service defines for itself are "internal": rpc.status_code tells them
-// apart.
+// IsRejection tells whether errorType means that the service worked and said no
+// (bad input, no permission, does not exist…), and not that something failed.
+// Servers report rejections as warnings, so that errors are worth an alert.
+func IsRejection(errorType string) bool {
+	switch errorType {
+	case "invalid_input", "not_found", "unauthorized", "conflict", "expired", "cancelled", "rejected":
+		return true
+	}
+	return false
+}
+
+// errorTypeFromCode classifies the codes declared in nxcore. A code that a
+// service defines for itself, out of the range that JSON-RPC reserves, is a
+// deliberate answer: "rejected". rpc.status_code tells them apart.
 func errorTypeFromCode(code int) string {
 	switch code {
 	case -32700, -32600, -32602, -32099: // parse, invalid request, invalid params, not supported
@@ -237,7 +259,9 @@ func errorTypeFromCode(code int) string {
 		return "conflict"
 	case -32007:
 		return "connection"
-	default:
-		return "internal"
 	}
+	if code < -32768 || code > -32000 {
+		return "rejected"
+	}
+	return "internal"
 }

@@ -46,7 +46,7 @@ func (nc *NexusConn) TaskPushCtx(ctx context.Context, method string, params inte
 // options (see TaskOpts struct)
 // Returns the task result or error.
 func (nc *NexusConn) TaskPush(method string, params interface{}, timeout time.Duration, opts ...*TaskOpts) (interface{}, error) {
-	return nc.TaskPushCtx(context.Background(), method, params, timeout, opts...)
+	return nc.TaskPushCtx(nc.callContext(), method, params, timeout, opts...)
 }
 
 // TaskPushCh pushes a task to Nexus cloud.
@@ -106,6 +106,9 @@ func (nc *NexusConn) TaskPullCtx(_ context.Context, prefix string, timeout time.
 		Prio:   t.M("prio").IntZ(),
 		Detach: t.M("detach").BoolZ(),
 		User:   t.M("user").StringZ(),
+
+		CreationTime: t.M("creationTime").TimeZ(),
+		DeadLine:     t.M("deadLine").TimeZ(),
 	}
 	return task, nil
 }
@@ -174,7 +177,7 @@ func (t *Task) SendResultCtx(ctx context.Context, res interface{}) (interface{},
 // SendResult closes Task with result.
 // Returns the response object from Nexus or error.
 func (t *Task) SendResult(res interface{}) (interface{}, error) {
-	return t.SendResultCtx(context.Background(), res)
+	return t.SendResultCtx(t.nc.callContext(), res)
 }
 
 // SendErrorCtx closes Task with error, propagating the OTel trace context.
@@ -207,7 +210,7 @@ func (t *Task) SendErrorCtx(ctx context.Context, code int, message string, data 
 // data is an optional extra info object.
 // Returns the response object from Nexus or error.
 func (t *Task) SendError(code int, message string, data interface{}) (interface{}, error) {
-	return t.SendErrorCtx(context.Background(), code, message, data)
+	return t.SendErrorCtx(t.nc.callContext(), code, message, data)
 }
 
 // RejectCtx rejects the task, propagating the OTel trace context.
@@ -221,7 +224,7 @@ func (t *Task) RejectCtx(ctx context.Context) (interface{}, error) {
 
 // Reject rejects the task. Task is returned to Nexus tasks queue.
 func (t *Task) Reject() (interface{}, error) {
-	return t.RejectCtx(context.Background())
+	return t.RejectCtx(t.nc.callContext())
 }
 
 // AcceptCtx accepts a detached task, propagating the OTel trace context.
@@ -232,7 +235,13 @@ func (t *Task) AcceptCtx(ctx context.Context) (interface{}, error) {
 
 // Accept accepts a detached task. Is an alias for SendResult(nil).
 func (t *Task) Accept() (interface{}, error) {
-	return t.AcceptCtx(context.Background())
+	return t.AcceptCtx(t.nc.callContext())
+}
+
+// BindContext makes every call done through t and its connection, answers
+// included, part of the trace of ctx.
+func (t *Task) BindContext(ctx context.Context) {
+	t.nc = t.nc.WithContext(ctx)
 }
 
 // GetConn retrieves the task underlying nexus connection.
