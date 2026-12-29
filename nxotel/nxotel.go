@@ -86,6 +86,7 @@ type Call struct {
 	span   trace.Span
 	start  time.Time
 	method string
+	attrs  []attribute.KeyValue // added with SetAttributes
 }
 
 // Start begins a call to method, the full Nexus method ("test.fibonacci.fib").
@@ -116,6 +117,14 @@ func (o *Otel) start(ctx context.Context, spanName, method string, attrs ...attr
 	return ctx, &Call{otel: o, ctx: ctx, span: span, start: start, method: method}
 }
 
+// SetAttributes adds attrs to the span and to the metric of the call. Each one
+// must have a few fixed values, since it is a metric attribute. Call it before
+// [Call.End], from the same goroutine.
+func (c *Call) SetAttributes(attrs ...attribute.KeyValue) {
+	c.span.SetAttributes(attrs...)
+	c.attrs = append(c.attrs, attrs...)
+}
+
 // End finishes the call and returns its duration. A non-nil err marks it as
 // failed, with the class given by [ErrorType].
 func (c *Call) End(err error) time.Duration {
@@ -140,7 +149,7 @@ func (c *Call) EndWithType(err error, errorType string) time.Duration {
 		c.span.SetAttributes(errorAttrs(err, errorType)...)
 	}
 	c.span.End(trace.WithTimestamp(c.start.Add(took)))
-	c.otel.record(c.ctx, took, c.method, err, errorType)
+	c.otel.record(c.ctx, took, c.method, err, errorType, c.attrs...)
 	return took
 }
 
@@ -149,7 +158,7 @@ func (o *Otel) Record(ctx context.Context, start time.Time, method string, err e
 	o.record(ctx, time.Since(start), method, err, ErrorType(err))
 }
 
-func (o *Otel) record(ctx context.Context, took time.Duration, method string, err error, errorType string) {
+func (o *Otel) record(ctx context.Context, took time.Duration, method string, err error, errorType string, extra ...attribute.KeyValue) {
 	if code, ok := StatusCode(err); ok && code == codeMethodNotFound {
 		method = otherMethod
 	}
@@ -160,6 +169,7 @@ func (o *Otel) record(ctx context.Context, took time.Duration, method string, er
 	if err != nil {
 		attrs = append(attrs, errorAttrs(err, errorType)...)
 	}
+	attrs = append(attrs, extra...)
 	o.histogram().Record(ctx, took.Seconds(), metric.WithAttributes(attrs...))
 }
 

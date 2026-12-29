@@ -112,6 +112,18 @@ func TestCall(t *testing.T) {
 			codes.Unset,
 		},
 		{
+			"with an attribute of its own",
+			func(o *Otel) {
+				_, c := o.Start(context.Background(), "test.fib")
+				c.SetAttributes(attribute.String("outcome", "incomplete"))
+				c.End(nil)
+			},
+			"test.fib",
+			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "outcome": "incomplete"},
+			map[string]string{"rpc.system.name": "jsonrpc", "rpc.method": "test.fib", "outcome": "incomplete"},
+			codes.Unset,
+		},
+		{
 			"failure",
 			func(o *Otel) { _, c := o.Start(context.Background(), "test.fib"); c.End(fakeRPCError{-32603}) },
 			"test.fib",
